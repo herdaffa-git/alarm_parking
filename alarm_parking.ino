@@ -1,13 +1,17 @@
-// Commit 2: Tambah tampilan jarak dan status pada LCD 16x2 I2C (auto-scan alamat)
-
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
 // ================= KONFIGURASI PIN =================
-#define TRIG_PIN 4   // D4
-#define ECHO_PIN 18  // D18 (lewat pembagi tegangan 3x 10k ohm)
-#define SDA_PIN  19  // D19
-#define SCL_PIN  21  // D21
+#define TRIG_PIN   4   // D4
+#define ECHO_PIN   18  // D18 (lewat pembagi tegangan 3x 10k ohm)
+#define BUZZER_PIN 33  // D33 (MH-FMD)
+#define SDA_PIN    19  // D19
+#define SCL_PIN    21  // D21
+
+// false = Active Buzzer (bunyi pakai LOW biasa)
+// Ubah ke true jika buzzer hanya bunyi "klik" dan tidak bersuara (tipe Passive)
+#define BUZZER_PASSIVE false
+#define BUZZER_FREQ    4000
 
 // ================= OBJEK & VARIABEL =================
 LiquidCrystal_I2C* lcd = nullptr;
@@ -20,6 +24,57 @@ String statusParkir = "AMAN";
 unsigned long lastSensorMs = 0;
 unsigned long lastLcdMs = 0;
 unsigned long lastSerialMs = 0;
+unsigned long lastBeepMs = 0;
+bool buzzerSedangNyala = false;
+bool faseBeepAktif = false;
+
+// ================= FUNGSI BUZZER =================
+void setBuzzer(bool nyala) {
+  if (nyala == buzzerSedangNyala) return;
+  buzzerSedangNyala = nyala;
+
+  if (BUZZER_PASSIVE) {
+    if (nyala) {
+      tone(BUZZER_PIN, BUZZER_FREQ);
+    } else {
+      noTone(BUZZER_PIN);
+      digitalWrite(BUZZER_PIN, HIGH);
+    }
+  } else {
+    digitalWrite(BUZZER_PIN, nyala ? LOW : HIGH);
+  }
+}
+
+void updateBuzzer() {
+  if (jarakSaatIni < 0) {
+    faseBeepAktif = false;
+    setBuzzer(false);
+    return;
+  }
+
+  int batasHatiHati = batasBahaya + RENTANG_HATI_HATI;
+
+  if (jarakSaatIni <= batasBahaya) {
+    setBuzzer(true);
+  } else if (jarakSaatIni <= batasHatiHati) {
+    unsigned long sekarang = millis();
+    int jedaMati = map((int)jarakSaatIni, batasBahaya, batasHatiHati, 60, 450);
+    jedaMati = constrain(jedaMati, 60, 450);
+
+    if (faseBeepAktif && (sekarang - lastBeepMs >= 70)) {
+      faseBeepAktif = false;
+      lastBeepMs = sekarang;
+      setBuzzer(false);
+    } else if (!faseBeepAktif && (sekarang - lastBeepMs >= (unsigned long)jedaMati)) {
+      faseBeepAktif = true;
+      lastBeepMs = sekarang;
+      setBuzzer(true);
+    }
+  } else {
+    faseBeepAktif = false;
+    setBuzzer(false);
+  }
+}
 
 // ================= FUNGSI SENSOR & LCD =================
 byte cariAlamatI2C() {
@@ -68,6 +123,8 @@ void setup() {
   Serial.begin(115200);
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, HIGH);
 
   Wire.begin(SDA_PIN, SCL_PIN);
   byte alamat = cariAlamatI2C();
@@ -78,7 +135,7 @@ void setup() {
     lcd->setCursor(0, 0);
     lcd->print("Alarm Parking   ");
     lcd->setCursor(0, 1);
-    lcd->print("LCD Siap...     ");
+    lcd->print("Buzzer Siap...  ");
     Serial.printf("\n[LCD] OK di 0x%X\n", alamat);
   } else {
     Serial.println("\n[LCD] Tidak terdeteksi! Cek D19(SDA) & D21(SCL).");
@@ -104,6 +161,8 @@ void loop() {
     }
   }
 
+  updateBuzzer();
+
   if (sekarang - lastLcdMs >= 250) {
     lastLcdMs = sekarang;
     updateLCD();
@@ -114,3 +173,5 @@ void loop() {
     Serial.printf("Jarak: %.1f cm | Status: %s\n", jarakSaatIni, statusParkir.c_str());
   }
 }
+
+--- AKHIR KODE COMMIT 3 ---
