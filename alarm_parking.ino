@@ -1,4 +1,4 @@
-// Commit 4: Integrasi Wi-Fi STA, Web Server monitoring, dan mode Standby LCD
+// Commit 5 (Final): Tambah kontrol Mute Buzzer dan slider batas bahaya di web
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -26,14 +26,15 @@ WebServer server(80);
 LiquidCrystal_I2C* lcd = nullptr;
 
 float jarakSaatIni = -1.0;
-int batasBahaya = 6;                         // cm (skala mainan)
+int batasBahaya = 6;                         // cm (skala mainan, range web 3 - 25 cm)
 const int RENTANG_HATI_HATI = 14;            // Zona HATI-HATI = batasBahaya + 14 cm (6 - 20 cm)
 const unsigned long DELAY_STANDBY_MS = 3000; // Jeda 3 detik di tulisan AMAN sebelum STANDBY
 
+bool isMuted = false;
 String statusParkir = "AMAN";
 String ipLokal = "Belum Konek";
 
-bool modeStandby = true;
+bool modeStandby = true;                     // Awal nyala langsung siap di mode standby
 unsigned long waktuMulaiAman = 0;
 
 unsigned long lastSensorMs = 0;
@@ -61,7 +62,7 @@ void setBuzzer(bool nyala) {
 }
 
 void updateBuzzer() {
-  if (jarakSaatIni < 0) {
+  if (isMuted || jarakSaatIni < 0) {
     faseBeepAktif = false;
     setBuzzer(false);
     return;
@@ -121,13 +122,15 @@ void updateLCD() {
   char baris2[17];
 
   if (modeStandby) {
-    snprintf(baris1, sizeof(baris1), "%-16s", "STANDBY [ACTIVE]");
+    // MODE STANDBY: Tampilkan status standby & alamat IP
+    snprintf(baris1, sizeof(baris1), "%-16s", isMuted ? "STANDBY [MUTE]" : "STANDBY [ACTIVE]");
     snprintf(baris2, sizeof(baris2), "%-16s", ipLokal.c_str());
   } else {
+    // MODE AKTIF (termasuk jeda 3 detik saat status AMAN)
     if (jarakSaatIni < 0) {
-      snprintf(baris1, sizeof(baris1), "Jarak: --- cm   ");
+      snprintf(baris1, sizeof(baris1), "Jarak: --- cm %s", isMuted ? " M" : "  ");
     } else {
-      snprintf(baris1, sizeof(baris1), "Jarak:%5.1f cm  ", jarakSaatIni);
+      snprintf(baris1, sizeof(baris1), "Jarak:%5.1f cm%s", jarakSaatIni, isMuted ? " M" : "  ");
     }
     snprintf(baris2, sizeof(baris2), "%-10s B:%2d ", statusParkir.c_str(), batasBahaya);
   }
@@ -138,7 +141,7 @@ void updateLCD() {
   lcd->print(baris2);
 }
 
-// ================= HALAMAN WEB SERVER (MONITORING) =================
+// ================= HALAMAN WEB SERVER =================
 const char HTML_PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="id">
@@ -155,6 +158,11 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
     .AMAN { background: #1b5e20; color: #a5d6a7; }
     .HATI-HATI { background: #f57f17; color: #fff8e1; }
     .STOP { background: #b71c1c; color: #ffcdd2; }
+    .panel { background: #2a2a2a; padding: 14px; border-radius: 10px; margin-top: 14px; }
+    button { width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 1rem; font-weight: bold; cursor: pointer; }
+    .btn-mute { background: #1976d2; color: white; }
+    .btn-muted { background: #616161; color: #eee; }
+    input[type=range] { width: 100%; margin: 10px 0; }
   </style>
 </head>
 <body>
@@ -162,6 +170,15 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
     <h2>Smart Parking IoT</h2>
     <div id="jarak" class="jarak">-- cm</div>
     <div id="status" class="badge AMAN">MEMUAT...</div>
+
+    <div class="panel">
+      <button id="btnMute" class="btn-mute" onclick="toggleMute()">Mute Buzzer</button>
+    </div>
+
+    <div class="panel">
+      <div>Batas Bahaya (STOP): <strong id="valBatas">6</strong> cm</div>
+      <input type="range" id="sliderBatas" min="3" max="25" value="6" onchange="ubahBatas(this.value)" oninput="document.getElementById('valBatas').innerText=this.value">
+    </div>
   </div>
 
   <script>
@@ -173,7 +190,26 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
         const st = document.getElementById('status');
         st.innerText = d.status;
         st.className = 'badge ' + (d.status === 'STOP!' ? 'STOP' : d.status);
+
+        const btn = document.getElementById('btnMute');
+        btn.innerText = d.muted ? 'Unmute Buzzer (Mati)' : 'Mute Buzzer (Aktif)';
+        btn.className = d.muted ? 'btn-muted' : 'btn-mute';
+
+        if (document.activeElement.id !== 'sliderBatas') {
+          document.getElementById('sliderBatas').value = d.batas;
+          document.getElementById('valBatas').innerText = d.batas;
+        }
       } catch (e) {}
+    }
+
+    async function toggleMute() {
+      await fetch('/mute');
+      refreshData();
+    }
+
+    async function ubahBatas(val) {
+      await fetch('/set?batas=' + val);
+      refreshData();
     }
 
     setInterval(refreshData, 250);
@@ -190,9 +226,23 @@ void handleRoot() {
 void handleData() {
   String json = "{";
   json += "\"jarak\":" + String(jarakSaatIni, 1) + ",";
-  json += "\"status\":\"" + statusParkir + "\"";
+  json += "\"status\":\"" + statusParkir + "\",";
+  json += "\"muted\":" + String(isMuted ? "true" : "false") + ",";
+  json += "\"batas\":" + String(batasBahaya);
   json += "}";
   server.send(200, "application/json", json);
+}
+
+void handleMute() {
+  isMuted = !isMuted;
+  server.send(200, "text/plain", isMuted ? "MUTED" : "UNMUTED");
+}
+
+void handleSetBatas() {
+  if (server.hasArg("batas")) {
+    batasBahaya = constrain(server.arg("batas").toInt(), 3, 25);
+  }
+  server.send(200, "text/plain", String(batasBahaya));
 }
 
 // ================= SETUP & LOOP =================
@@ -241,6 +291,8 @@ void setup() {
 
   server.on("/", handleRoot);
   server.on("/data", handleData);
+  server.on("/mute", handleMute);
+  server.on("/set", handleSetBatas);
   server.begin();
 }
 
@@ -257,6 +309,7 @@ void loop() {
     if (jarakSaatIni < 0 || jarakSaatIni > batasHatiHati) {
       statusParkir = "AMAN";
 
+      // Mulai hitung jeda menuju STANDBY jika sebelumnya sedang aktif
       if (!modeStandby) {
         if (waktuMulaiAman == 0) {
           waktuMulaiAman = sekarang;
@@ -265,6 +318,7 @@ void loop() {
         }
       }
     } else {
+      // Objek terdeteksi: keluar dari standby dan reset timer
       modeStandby = false;
       waktuMulaiAman = 0;
 
@@ -289,3 +343,5 @@ void loop() {
                   ipLokal.c_str(), jarakSaatIni, statusParkir.c_str(), modeStandby ? "YA" : "TIDAK");
   }
 }
+
+--- AKHIR KODE COMMIT 5 ---
