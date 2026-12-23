@@ -1,3 +1,7 @@
+// Commit 4: Integrasi Wi-Fi STA, Web Server monitoring, dan mode Standby LCD
+
+#include <WiFi.h>
+#include <WebServer.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
@@ -13,13 +17,24 @@
 #define BUZZER_PASSIVE false
 #define BUZZER_FREQ    4000
 
+// ================= KONFIGURASI WI-FI RUMAH (2.4 GHz) =================
+const char* WIFI_SSID = "NAMA_WIFI_RUMAH";
+const char* WIFI_PASS = "PASSWORD_WIFI_RUMAH";
+
 // ================= OBJEK & VARIABEL =================
+WebServer server(80);
 LiquidCrystal_I2C* lcd = nullptr;
 
 float jarakSaatIni = -1.0;
-int batasBahaya = 6;              // cm (skala mainan)
-const int RENTANG_HATI_HATI = 14; // Zona HATI-HATI = batasBahaya + 14 cm (6 - 20 cm)
+int batasBahaya = 6;                         // cm (skala mainan)
+const int RENTANG_HATI_HATI = 14;            // Zona HATI-HATI = batasBahaya + 14 cm (6 - 20 cm)
+const unsigned long DELAY_STANDBY_MS = 3000; // Jeda 3 detik di tulisan AMAN sebelum STANDBY
+
 String statusParkir = "AMAN";
+String ipLokal = "Belum Konek";
+
+bool modeStandby = true;
+unsigned long waktuMulaiAman = 0;
 
 unsigned long lastSensorMs = 0;
 unsigned long lastLcdMs = 0;
@@ -105,17 +120,79 @@ void updateLCD() {
   char baris1[17];
   char baris2[17];
 
-  if (jarakSaatIni < 0) {
-    snprintf(baris1, sizeof(baris1), "Jarak: --- cm   ");
+  if (modeStandby) {
+    snprintf(baris1, sizeof(baris1), "%-16s", "STANDBY [ACTIVE]");
+    snprintf(baris2, sizeof(baris2), "%-16s", ipLokal.c_str());
   } else {
-    snprintf(baris1, sizeof(baris1), "Jarak:%5.1f cm  ", jarakSaatIni);
+    if (jarakSaatIni < 0) {
+      snprintf(baris1, sizeof(baris1), "Jarak: --- cm   ");
+    } else {
+      snprintf(baris1, sizeof(baris1), "Jarak:%5.1f cm  ", jarakSaatIni);
+    }
+    snprintf(baris2, sizeof(baris2), "%-10s B:%2d ", statusParkir.c_str(), batasBahaya);
   }
-  snprintf(baris2, sizeof(baris2), "%-10s B:%2d ", statusParkir.c_str(), batasBahaya);
 
   lcd->setCursor(0, 0);
   lcd->print(baris1);
   lcd->setCursor(0, 1);
   lcd->print(baris2);
+}
+
+// ================= HALAMAN WEB SERVER (MONITORING) =================
+const char HTML_PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Smart Parking Assistant</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #121212; color: #f1f1f1; text-align: center; margin: 0; padding: 20px; }
+    .card { max-width: 400px; margin: auto; background: #1e1e1e; padding: 20px; border-radius: 14px; box-shadow: 0 4px 15px rgba(0,0,0,0.4); }
+    h2 { margin-top: 0; font-size: 1.3rem; }
+    .jarak { font-size: 3.2rem; font-weight: bold; margin: 12px 0; }
+    .badge { display: inline-block; padding: 8px 20px; border-radius: 20px; font-weight: bold; font-size: 1.1rem; margin-bottom: 18px; }
+    .AMAN { background: #1b5e20; color: #a5d6a7; }
+    .HATI-HATI { background: #f57f17; color: #fff8e1; }
+    .STOP { background: #b71c1c; color: #ffcdd2; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Smart Parking IoT</h2>
+    <div id="jarak" class="jarak">-- cm</div>
+    <div id="status" class="badge AMAN">MEMUAT...</div>
+  </div>
+
+  <script>
+    async function refreshData() {
+      try {
+        const res = await fetch('/data');
+        const d = await res.json();
+        document.getElementById('jarak').innerText = d.jarak < 0 ? '--- cm' : d.jarak.toFixed(1) + ' cm';
+        const st = document.getElementById('status');
+        st.innerText = d.status;
+        st.className = 'badge ' + (d.status === 'STOP!' ? 'STOP' : d.status);
+      } catch (e) {}
+    }
+
+    setInterval(refreshData, 250);
+    refreshData();
+  </script>
+</body>
+</html>
+)rawliteral";
+
+void handleRoot() {
+  server.send(200, "text/html", HTML_PAGE);
+}
+
+void handleData() {
+  String json = "{";
+  json += "\"jarak\":" + String(jarakSaatIni, 1) + ",";
+  json += "\"status\":\"" + statusParkir + "\"";
+  json += "}";
+  server.send(200, "application/json", json);
 }
 
 // ================= SETUP & LOOP =================
@@ -133,18 +210,43 @@ void setup() {
     lcd->init();
     lcd->backlight();
     lcd->setCursor(0, 0);
-    lcd->print("Alarm Parking   ");
+    lcd->print("Konek Wi-Fi...  ");
     lcd->setCursor(0, 1);
-    lcd->print("Buzzer Siap...  ");
+    lcd->print("Mohon tunggu    ");
     Serial.printf("\n[LCD] OK di 0x%X\n", alamat);
   } else {
     Serial.println("\n[LCD] Tidak terdeteksi! Cek D19(SDA) & D21(SCL).");
   }
 
-  delay(1000);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Menyambungkan ke ");
+  Serial.print(WIFI_SSID);
+
+  unsigned long mulaiKonek = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - mulaiKonek < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    ipLokal = WiFi.localIP().toString();
+    Serial.println("\n[Wi-Fi] Tersambung!");
+    Serial.print("Buka Web di: http://");
+    Serial.println(ipLokal);
+  } else {
+    ipLokal = "Wi-Fi Gagal!";
+    Serial.println("\n[Wi-Fi] Gagal konek (cek SSID/password & pastikan 2.4 GHz).");
+  }
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.begin();
 }
 
 void loop() {
+  server.handleClient();
+
   unsigned long sekarang = millis();
 
   if (sekarang - lastSensorMs >= 120) {
@@ -154,10 +256,23 @@ void loop() {
     int batasHatiHati = batasBahaya + RENTANG_HATI_HATI;
     if (jarakSaatIni < 0 || jarakSaatIni > batasHatiHati) {
       statusParkir = "AMAN";
-    } else if (jarakSaatIni <= batasBahaya) {
-      statusParkir = "STOP!";
+
+      if (!modeStandby) {
+        if (waktuMulaiAman == 0) {
+          waktuMulaiAman = sekarang;
+        } else if (sekarang - waktuMulaiAman >= DELAY_STANDBY_MS) {
+          modeStandby = true;
+        }
+      }
     } else {
-      statusParkir = "HATI-HATI";
+      modeStandby = false;
+      waktuMulaiAman = 0;
+
+      if (jarakSaatIni <= batasBahaya) {
+        statusParkir = "STOP!";
+      } else {
+        statusParkir = "HATI-HATI";
+      }
     }
   }
 
@@ -170,8 +285,7 @@ void loop() {
 
   if (sekarang - lastSerialMs >= 1000) {
     lastSerialMs = sekarang;
-    Serial.printf("Jarak: %.1f cm | Status: %s\n", jarakSaatIni, statusParkir.c_str());
+    Serial.printf("IP: %s | Jarak: %.1f cm | Status: %s | Standby: %s\n",
+                  ipLokal.c_str(), jarakSaatIni, statusParkir.c_str(), modeStandby ? "YA" : "TIDAK");
   }
 }
-
---- AKHIR KODE COMMIT 3 ---
